@@ -12,22 +12,17 @@
 //   - Any replica can serve any request; nothing routes on a session.
 //   - A subscription lives exactly as long as its listen stream. The
 //     replica holding the stream delivers `notifications/resources/
-//     updated` for it. A dropped stream is NOT re-issued: on go-sdk
-//     v1.7.0 these streams carry no SSE event IDs, the client abandons
-//     a listen POST that dies without one, and — because the listen
-//     call is dispatched fire-and-forget — no error surfaces to the
-//     application. A later Subscribe for the same URI is a no-op while
-//     the client still thinks it is subscribed. Each Subscribe opens
-//     its own per-URI listen stream, so a separate heartbeat resource
-//     attests only its own stream: to detect a dead stream, the server
-//     must touch every watched URI on an interval — this binary does,
-//     via watchHeartbeat (-heartbeat, default 30s). Recovery on go-sdk
-//     v1.7.0 is a full reconnect: Unsubscribe (like any canceled
-//     in-flight call) emits a notifications/cancelled POST missing the
-//     _meta protocolVersion the 2026-07-28 protocol requires, the
-//     server rejects it, and the client hard-fails the whole session —
-//     so close the ClientSession, Connect a fresh one (any replica
-//     answers), re-Subscribe every URI, and re-read to reconcile.
+//     updated` for it. A dropped stream is NOT re-issued: protocol
+//     2026-07-28 has no Last-Event-ID resumption, so the client does
+//     not retry a listen POST whose connection dies, and — because the
+//     listen call is dispatched fire-and-forget — no error surfaces to
+//     the application. Each Subscribe opens its own per-URI listen
+//     stream, so a separate heartbeat resource attests only its own
+//     stream: to detect a dead stream, the server must touch every
+//     watched URI on an interval — this binary does, via
+//     watchHeartbeat (-heartbeat, default 30s). Recovery is per URI:
+//     Unsubscribe, Subscribe again on the same session, and re-read to
+//     reconcile.
 //   - SubscribeHandler / UnsubscribeHandler fire per URI exactly as in
 //     the legacy modes — `subscriptions/listen` routes through the same
 //     gate — so ACL checks carry over unchanged.

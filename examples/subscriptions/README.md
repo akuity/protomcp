@@ -229,16 +229,19 @@ rejects those legacy lifecycle RPCs outright
 subscriptions, whose params carry the SEP-2575 `_meta` protocol version,
 are accepted.
 
-**A dropped listen stream is not replaced, and the loss is silent.** On
-go-sdk v1.7.0, streams on this protocol carry no SSE event IDs, and the
-client abandons a POST stream whose connection dies without one instead
-of retrying it; because `subscriptions/listen` is dispatched
-fire-and-forget, the synthesized `request terminated without response`
-error is discarded, so no error surfaces to the application. A later
-`ClientSession.Subscribe` for the same URI is a no-op while the client
-still believes it is subscribed (and a `Subscribe` whose initial listen
-call fails leaves the same stale entry behind), so a dead subscription
-cannot be repaired in place by subscribing again.
+**A dropped listen stream is not replaced, and the loss is silent.**
+Protocol 2026-07-28 has no `Last-Event-ID` resumption, so the client
+does not retry a listen POST whose connection dies; because
+`subscriptions/listen` is dispatched fire-and-forget, the resulting
+error is discarded, so no error surfaces to the application. When the
+client does see the stream end, it forgets the subscription, and a later
+`ClientSession.Subscribe` for the URI opens a new stream; the SDK never
+re-subscribes on its own. A stream that dies without the client noticing
+(a half-open connection) keeps its entry, and `Subscribe` for that URI
+stays a no-op until `Unsubscribe` clears it. The server's SSE keep-alive
+comment (`StreamableHTTPOptions.StreamKeepAlive`, every 30s by default)
+stops proxies from closing an idle stream, but it carries no event, so
+it tells the client nothing.
 
 Detection has to ride each watched URI's own stream:
 `ClientSession.Subscribe` opens a separate `subscriptions/listen` POST
@@ -256,24 +259,24 @@ stateless POST and succeeds whether or not the listen stream is alive,
 so polling bounds how stale a client can silently become, but an
 unchanged resource reveals nothing and a dead stream goes undetected.
 
-Recovery is session-scoped on go-sdk v1.7.0. The natural per-URI cycle
-— `Unsubscribe` to clear the client-side entry, then a fresh
-`Subscribe` — does not survive contact with the implementation:
-canceling the listen call makes the client send a
-`notifications/cancelled` POST without the
-`_meta["io.modelcontextprotocol/protocolVersion"]` the 2026-07-28
-protocol requires on every message (`cancelCall` skips the
-`injectRequestMeta` step every other client send performs), the server
-rejects it (`-32602` over HTTP 400), and the client treats the failed
-send as fatal and permanently fails the connection. From that point
-every awaited call returns `connection closed` and every
-fire-and-forget send — a re-`Subscribe` included — vanishes silently;
-canceling any in-flight request poisons the session through the same
-path. Until that is fixed upstream, recover by replacing the session:
-close the poisoned `ClientSession`, `Connect` a fresh one (any replica
-answers), re-`Subscribe` every watched URI, and re-read each one to
-reconcile updates missed while dark. The e2e suite pins both halves —
-the poisoning and the reconnect recovery.
+Recovery is per URI. When a URI's heartbeat goes missing, `Unsubscribe`
+it, `Subscribe` it again on the same session, and re-read it to
+reconcile updates missed while the stream was dark. `Unsubscribe` comes
+first because it clears the client-side entry even when the client never
+saw the old stream end. It cancels the listen call, so the client sends
+a `notifications/cancelled` POST, which carries no
+`_meta["io.modelcontextprotocol/protocolVersion"]`. A server on go-sdk
+v1.8.0 or later accepts it with HTTP 202
+([modelcontextprotocol/go-sdk#1215](https://github.com/modelcontextprotocol/go-sdk/pull/1215)),
+and a client on v1.9.0 or later keeps its session even when an older
+server rejects it
+([modelcontextprotocol/go-sdk#1353](https://github.com/modelcontextprotocol/go-sdk/pull/1353)).
+Only an older client talking to an older server loses the whole session
+there: every awaited call returns `connection closed`, and canceling any
+in-flight request does the same. In that combination, fall back to
+replacing the session: close the `ClientSession`, `Connect` a fresh one
+(any replica answers), re-`Subscribe` every watched URI, and re-read each
+one.
 
 `PropagateRequestCancellation` ties each in-flight handler context to
 its HTTP request, so a client that goes away mid-call cancels the
@@ -284,8 +287,8 @@ blocks until its request ends.)
 The e2e suite in `cmd/subscriptions-stateless/main_test.go` pins the
 whole contract: 2026-07-28 negotiated over plain HTTP, listen-based
 delivery to concurrent clients, unsubscribe teardown, heartbeats
-arriving with no mutation at all, the Unsubscribe poisoning and its
-reconnect recovery, handler cancellation on request abort, and the
+arriving with no mutation at all, the per-URI Unsubscribe and Subscribe
+recovery on one session, handler cancellation on request abort, and the
 same endpoint still answering a classic `initialize` from pre-2026
 clients.
 

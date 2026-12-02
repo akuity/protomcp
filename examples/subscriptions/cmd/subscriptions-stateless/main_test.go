@@ -11,6 +11,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -36,6 +37,7 @@ type harness struct {
 	hb           *watchHeartbeat // tracked, but not ticking until a test runs it
 	subscribed   chan string     // URI per SubscribeHandler invocation
 	unsubscribed chan string     // URI per UnsubscribeHandler invocation
+	cancelled    chan int        // HTTP status per notifications/cancelled POST
 }
 
 func startHarness(t *testing.T) *harness {
@@ -52,6 +54,7 @@ func startHarness(t *testing.T) *harness {
 		hb:           newWatchHeartbeat(),
 		subscribed:   make(chan string, 16),
 		unsubscribed: make(chan string, 16),
+		cancelled:    make(chan int, 16),
 	}
 	h.srv = newStatelessServer(grpcClient,
 		func(_ context.Context, req *mcp.SubscribeRequest) error {
@@ -76,10 +79,51 @@ func startHarness(t *testing.T) *harness {
 			&mcp.ResourceUpdatedNotificationParams{URI: "tasks://" + id})
 	}
 
-	ts := httptest.NewServer(h.srv)
+	ts := httptest.NewServer(h.observeCancellations(h.srv))
 	t.Cleanup(ts.Close)
 	h.url = ts.URL
 	return h
+}
+
+// observeCancellations reports the HTTP status the server gives each
+// notifications/cancelled POST. Other requests pass through unwrapped,
+// so listen streams keep their own ResponseWriter.
+func (h *harness) observeCancellations(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var msg struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(body, &msg) != nil || msg.Method != "notifications/cancelled" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		select {
+		case h.cancelled <- rec.code:
+		default:
+		}
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.code = code
+	r.ResponseWriter.WriteHeader(code)
 }
 
 // connect dials the harness with the real SDK client over Streamable
@@ -178,7 +222,7 @@ func postLegacySubscriptionRPC(t *testing.T, h *harness, method, uri string) []b
 	return respBody
 }
 
-// TestStateless_ToolCallsOnModernProtocol pins the baseline: a v1.7.0
+// TestStateless_ToolCallsOnModernProtocol pins the baseline: the SDK
 // client against the stateless endpoint negotiates >= 2026-07-28 (the
 // connect helper asserts it) and normal tool round-trips work.
 func TestStateless_ToolCallsOnModernProtocol(t *testing.T) {
@@ -365,34 +409,19 @@ func TestStateless_HeartbeatDeliversWithoutMutation(t *testing.T) {
 	}
 }
 
-// TestStateless_UnsubscribeKillsSessionReconnectRecovers pins the
-// recovery story the README documents, in both halves.
-//
-// The poisoning half is a go-sdk v1.7.0 defect: Unsubscribe cancels
-// the per-URI listen call, which makes the client send a
-// notifications/cancelled POST without the _meta protocolVersion the
-// 2026-07-28 protocol requires on every message (cancelCall skips the
-// injectRequestMeta step every other client send performs). The server
-// rejects it (-32602 over HTTP 400) and the client treats the failed
-// send as fatal, permanently failing the whole connection: awaited
-// calls return "connection closed", and a re-Subscribe — dispatched
-// fire-and-forget — vanishes without reaching the server's gate.
-//
-// The recovery half is what works today: replace the session. A fresh
-// Connect negotiates anew (any replica could answer it), re-Subscribe
-// reaches the gate, and delivery resumes.
-//
-// If the poisoning assertions start failing, the upstream defect has
-// been fixed — revisit the README's recovery guidance, because the
-// cheaper per-URI Unsubscribe + Subscribe cycle becomes viable then.
-func TestStateless_UnsubscribeKillsSessionReconnectRecovers(t *testing.T) {
+// TestStateless_UnsubscribeThenSubscribeRecoversURI pins the per-URI
+// recovery cycle the README recommends: Unsubscribe, then Subscribe the
+// same URI on the same session, and delivery resumes. Unsubscribe
+// cancels the listen call, so the client sends notifications/cancelled;
+// the server must accept it and the session must stay usable.
+func TestStateless_UnsubscribeThenSubscribeRecoversURI(t *testing.T) {
 	ctx := context.Background()
 	h := startHarness(t)
 
 	notif := make(chan string, 16)
 	cs := h.connect(ctx, t, notif)
 
-	task := h.createTask(ctx, t, "reconnect-recovery")
+	task := h.createTask(ctx, t, "resubscribe-recovery")
 	uri := "tasks://" + task.Id
 
 	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {
@@ -405,39 +434,29 @@ func TestStateless_UnsubscribeKillsSessionReconnectRecovers(t *testing.T) {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
 	waitForURI(t, h.unsubscribed, uri, "UnsubscribeHandler")
-
-	// The cancelled notification goes out asynchronously; poll until
-	// its rejection has latched the client connection into failure.
-	deadline := time.After(5 * time.Second)
-	for {
-		if _, err := cs.ListResources(ctx, &mcp.ListResourcesParams{}); err != nil {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("session survived Unsubscribe: the upstream cancelled-notification defect appears fixed — revisit the README recovery guidance and this test")
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-
-	// A re-Subscribe on the poisoned session is dispatched into the
-	// failed connection and must not reach the server's gate.
-	_ = cs.Subscribe(ctx, &mcp.SubscribeParams{URI: uri})
 	select {
-	case got := <-h.subscribed:
-		t.Fatalf("SubscribeHandler fired for %q on a poisoned session", got)
-	case <-time.After(700 * time.Millisecond):
+	case code := <-h.cancelled:
+		if code != http.StatusAccepted {
+			t.Fatalf("notifications/cancelled answered HTTP %d, want %d", code, http.StatusAccepted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unsubscribe sent no notifications/cancelled within 5s")
 	}
 
-	// Recovery: a fresh session against the same server — nothing
-	// server-side needs cleaning up.
-	notif2 := make(chan string, 16)
-	cs2 := h.connect(ctx, t, notif2)
-	if err := cs2.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {
-		t.Fatalf("Subscribe (fresh session): %v", err)
+	if _, err := cs.ListResources(ctx, &mcp.ListResourcesParams{}); err != nil {
+		t.Fatalf("ListResources after Unsubscribe: %v", err)
 	}
-	waitForURI(t, h.subscribed, uri, "SubscribeHandler (fresh session)")
-	h.mutateUntilNotified(ctx, t, task, notif2)
+
+	// Drop updates delivered before the Unsubscribe, so only one sent
+	// over the new listen stream can satisfy the wait below.
+	for len(notif) > 0 {
+		<-notif
+	}
+	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {
+		t.Fatalf("Subscribe (same session): %v", err)
+	}
+	waitForURI(t, h.subscribed, uri, "SubscribeHandler (same session)")
+	h.mutateUntilNotified(ctx, t, task, notif)
 }
 
 // TestStateless_CancellationPropagatesToHandler proves
